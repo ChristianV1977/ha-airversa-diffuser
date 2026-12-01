@@ -21,7 +21,9 @@ async def async_setup_entry(
 ) -> None:
     """Set up the diffuser switch from a config entry."""
     diffuser: AirversaDiffuser = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([AirversaDiffuserSwitch(diffuser, entry)])
+    async_add_entities(
+        [AirversaDiffuserSwitch(diffuser, entry), AirversaFanSwitch(diffuser, entry)]
+    )
 
 
 class AirversaDiffuserSwitch(SwitchEntity):
@@ -72,3 +74,24 @@ class AirversaDiffuserSwitch(SwitchEntity):
     @callback
     def _handle_update(self) -> None:
         self.async_write_ha_state()
+
+
+class AirversaFanSwitch(AirversaDiffuserSwitch):
+    """Fan switch (4A byte3 bit1)."""
+
+    _attr_name = "Lüfter"
+    _attr_icon = "mdi:fan"
+
+    def __init__(self, diffuser: AirversaDiffuser, entry: ConfigEntry) -> None:
+        super().__init__(diffuser, entry)
+        self._attr_unique_id = f"{diffuser.address}_fan"
+
+    @property
+    def is_on(self) -> bool | None:
+        return self._diffuser.fan
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._diffuser.async_set_fan(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._diffuser.async_set_fan(False)

@@ -26,6 +26,8 @@ from bleak_retry_connector import BleakClientWithServiceCache, establish_connect
 
 from homeassistant.components import bluetooth
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.util import dt as dt_util
 
 from .const import (
     CHAR_UUID,
@@ -62,6 +64,10 @@ class AirversaDiffuser:
         self._desired: bool | None = None  # last requested state (queued)
 
         self._listeners: set[CALLBACK_TYPE] = set()
+        self.custom: bool | None = None
+        self.reply: bool | None = None
+        self.fan: bool | None = None  # from 4A byte3 bit1
+        self.slot: bytes | None = None  # last 4A push of slot 1 (read-modify-write base)
 
     # ------------------------------------------------------------------ state
     @property
@@ -159,14 +165,78 @@ class AirversaDiffuser:
         head = payload[0]
         # 0x8F = login reply: log only its length, never the raw bytes.
         if head == 0x8F:
-            _LOGGER.debug("%s: RX login reply len=%d", self.address, len(payload))
+            # shortcut: byte13/14 offsets inferred from protocol doc (hex pos 26-28 / byte 14), verify live.
+            b13 = payload[13] if len(payload) > 13 else None
+            b14 = payload[14] if len(payload) > 14 else None
+            self.custom = None if b13 is None else bool(b13 & 4)
+            self.reply = None if b14 is None else bool(b14 & 0x80)
+            _LOGGER.debug(
+                "%s: RX login reply len=%d error=%s b13=%s b14=%s custom=%s reply=%s",
+                self.address, len(payload), b"ERROR" in payload,
+                None if b13 is None else f"{b13:02x}",
+                None if b14 is None else f"{b14:02x}", self.custom, self.reply,
+            )
         else:
             _LOGGER.debug("%s: RX %s", self.address, payload.hex())
-        # Legacy ACK frames (head CMD|0x80) carry no state; app only checks head.
+        # ACK frames (head CMD|0x80) carry no state; app only checks the head byte.
         if head == 0x4D and len(payload) > 1:
             # 0x4D push: byte1 bit0 = enable (protocol doc section 5).
             self._is_on = bool(payload[1] & 1)
             self._notify_listeners()
+        elif head == 0x4A and len(payload) >= 14 and payload[5] == 1:
+            self.slot = payload
+            self.fan = bool(payload[3] & 2)
+            self._notify_listeners()
+        # With login flag reply the device expects CMD|0x80 per push (4A: + aroma + slot).
+        if self.reply and head < 0x80 and head != 0x8F:
+            ack = bytes([head | 0x80])
+            if head == 0x4A and len(payload) > 5:
+                ack += bytes([payload[1], payload[5]])
+            self.hass.async_create_task(self._async_write(ack))
+
+    async def _async_write(self, data: bytes) -> None:
+        client = self._client
+        if client is None or not client.is_connected:
+            return
+        try:
+            await client.write_gatt_char(CHAR_UUID, data, response=False)
+        except BleakError as err:
+            _LOGGER.debug("%s: write failed: %s", self.address, err)
+
+    async def async_set_fan(self, on: bool) -> None:
+        """Fan on/off (fixed variants from the app, aroma 1)."""
+        await self._async_write(bytes.fromhex("2a01020" + ("3" if on else "1")))
+
+    @property
+    def times(self) -> tuple[int, int] | None:
+        """(spray s, pause s) from slot 1, only if the device reports custom."""
+        if not self.custom or self.slot is None or len(self.slot) < 18:
+            return None
+        return (
+            int.from_bytes(self.slot[14:16], "big"),
+            int.from_bytes(self.slot[16:18], "big"),
+        )
+
+    async def async_set_times(self, spray: int | None = None, pause: int | None = None) -> None:
+        """Read-modify-write slot 1: only bytes 14-17 change."""
+        cur = self.times
+        if cur is None or not self.connected:
+            raise HomeAssistantError("slot 1 not read yet or device has no custom times")
+        spray = cur[0] if spray is None else spray
+        pause = cur[1] if pause is None else pause
+        f = bytearray(self.slot)
+        f[0] = 0x2A
+        f[3] = (2 if self.fan else 0) | 1  # write layout, differs from push byte3
+        f[4] = 0x00
+        f[14:16] = spray.to_bytes(2, "big")
+        f[16:18] = pause.to_bytes(2, "big")
+        await self._async_write(bytes(f[:18]))
+
+    async def _async_time_sync(self) -> None:
+        n = dt_util.now()
+        await self._async_write(
+            bytes([0x21, n.isoweekday() % 7, n.year % 100, n.month, n.day, n.hour, n.minute, n.second])
+        )
 
     @callback
     def _on_disconnect(self, _client) -> None:
@@ -237,6 +307,8 @@ class AirversaDiffuser:
             disconnected_callback=self._on_disconnect,
         )
         self._client = client
+        self.slot = None
+        self.reply = None
         try:
             await client.start_notify(CHAR_UUID, self._on_notify)
             await asyncio.sleep(HANDSHAKE_SETTLE)
@@ -244,6 +316,7 @@ class AirversaDiffuser:
             await asyncio.sleep(KEEPALIVE_SETTLE)
             await client.write_gatt_char(CHAR_UUID, KEEPALIVE, response=False)
 
+            await self._async_time_sync()
             self._connected = True
             self._notify_listeners()
             _LOGGER.info("%s: connected + handshaked", self.address)
