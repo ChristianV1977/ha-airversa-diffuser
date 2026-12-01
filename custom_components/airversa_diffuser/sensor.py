@@ -155,7 +155,7 @@ class AirversaFill(AirversaEntity, SensorEntity):
 
 
 class AirversaCounter(AirversaEntity, SensorEntity):
-    """Raw 0x4E value (u32), unknown meaning; kept for calibration."""
+    """Raw 0x4E value (u32): cumulative spray seconds; basis of the oil level."""
 
     _attr_name = "Betriebszähler"
     _attr_entity_category = EntityCategory.DIAGNOSTIC

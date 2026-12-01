@@ -108,7 +108,8 @@ class AirversaDiffuser:
         self.fill_raw: bytes | None = None  # last 0x43 push (label + refill record the app wrote into the device)
         self.fill: dict | None = None  # parse_fill() of it
         self.fill_anchor: dict | None = None  # {time, amount, rest}: the refill record the model started from
-        self.op_counter: int | None = None  # raw 0x4E u32, diagnostics
+        self.op_counter: int | None = None  # 0x4E u32 = cumulative spray seconds (measured 29.11.)
+        self.counter_anchor: int | None = None  # op_counter value at the last refill; None = take the next 0x4E value
 
         self._listeners: set[CALLBACK_TYPE] = set()
         # cached values (persisted in Store, survive HA restart)
@@ -168,6 +169,7 @@ class AirversaDiffuser:
             "oil": self.oil_raw.hex() if self.oil_raw else None, "oil_custom": self.oil_custom,
             "oil_est": self.oil_est, "oil_ts": None if self._oil_ts is None else self._oil_ts.isoformat(),
             "fill": self.fill_raw.hex() if self.fill_raw else None, "fill_anchor": self.fill_anchor, "op_counter": self.op_counter,
+            "counter_anchor": self.counter_anchor,
             "last": None if self.last_contact is None else self.last_contact.isoformat(),
         }
 
@@ -187,6 +189,9 @@ class AirversaDiffuser:
                 self.fill = parse_fill(self.fill_raw)
             self.fill_anchor = d.get("fill_anchor")
             self.op_counter = d.get("op_counter")
+            self.counter_anchor = d.get("counter_anchor")
+            if "counter_anchor" not in d and (self.fill_anchor or {}).get("time", "").startswith("2026-11-29T13:52"):
+                self.counter_anchor = 576  # shortcut: one-off seed for the 29.11. refill (first counter read after it, 15:07)
             self._oil_ts = datetime.fromisoformat(d["oil_ts"]) if d.get("oil_ts") else None
             if d.get("last"):
                 self.last_contact = dt_util.parse_datetime(d["last"])
@@ -230,13 +235,16 @@ class AirversaDiffuser:
             self.fill_anchor = {"time": f["time"].isoformat(), "amount": f["amount"], "rest": f["rest"]}
             self.oil_est = min(f["rest"] / 10, float(self.oil_capacity))
             self._oil_ts = dt_util.as_local(f["time"]).replace(tzinfo=None)
+            self.counter_anchor = None  # re-anchored on the next 0x4E value
         self._store.async_delay_save(self._data, 5)
         self._notify_listeners()
 
     @property
     def oil_level(self) -> tuple[float | None, str | None]:
-        """(mL, source). Device value once its rest has moved off the refill value, else the model."""
+        """(mL, source). Device spray counter since the refill; else device rest if it moved; else the model."""
         f, a = self.fill, self.fill_anchor
+        if a and self.counter_anchor is not None and self.op_counter is not None:
+            return max(0.0, min(a["amount"], float(self.oil_capacity)) - (self.op_counter - self.counter_anchor) * OIL_ML_PER_SPRAY_S), "zaehler"
         if f and a and f["rest"] != a["rest"] and 0 <= f["rest"] / 10 <= self.oil_capacity:
             return f["rest"] / 10, "geraet"  # shortcut: rest/10 is a hypothesis (0.1 mL), check against the first real decrease
         return (self.oil_est, "modell") if self.oil_est is not None else (None, None)
@@ -789,8 +797,12 @@ class AirversaDiffuser:
             self._touch()
             self._notify_listeners()
         elif head == 0x4E and len(payload) >= 5:
-            # diagnostics: 4e 00 00 01 e1 -> u32 481 (meaning unknown, maybe runtime); for later calibration
+            # 4e 00 00 01 e1 -> u32 481 = cumulative spray seconds
             self.op_counter = int.from_bytes(payload[1:5], "big")
+            if self.fill_anchor and (self.counter_anchor is None or self.op_counter < self.counter_anchor):
+                if self.counter_anchor is not None:
+                    _LOGGER.warning("%s: counter reset (%d < anchor %d), re-anchoring", self.address, self.op_counter, self.counter_anchor)
+                self.counter_anchor = self.op_counter
             _LOGGER.debug("%s: 0x4E counter=%d (u16=%d raw=%s) at %s", self.address, self.op_counter,
                           int.from_bytes(payload[3:5], "big"), payload.hex(), dt_util.utcnow().isoformat(timespec="seconds"))
             self._store.async_delay_save(self._data, 5)
