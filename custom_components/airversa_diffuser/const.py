@@ -45,14 +45,13 @@ CONNECT_BACKOFF = (0.0, 3.0, 8.0)  # 3 attempts
 SLOTS = 5
 LOCK_WAIT = 20.0  # s waiting for our own running operation (lock)
 CONNECT_BUDGET = 40.0  # s for connect + login (separate from the lock wait)
-NAME_BYTES = 16  # max UTF-8 bytes of device name / oil name (frame 4 + 16 = 20 B = default ATT payload)
-OIL_OFFSET = 4  # oil name starts at byte 4 of 0x48/0x28 (assumed like 0x42, not confirmed live)
+NAME_BYTES = 16  # max UTF-8 bytes of device name / oil name (frame = head + 16 B)
 OIL_CUSTOM = "Eigener Name"
 # shortcut: no official list exists (airversa.com names no scents, any oil fits); generic, extend freely
 OILS = (
     "Lavendel", "Zitrone", "Orange", "Grapefruit", "Bergamotte", "Pfefferminze", "Eukalyptus",
     "Rosmarin", "Teebaum", "Zitronengras", "Zedernholz", "Sandelholz", "Kiefer", "Vanille",
-    "Rose", "Jasmin", "Ylang-Ylang", "Meeresbriese",
+    "Rose", "Jasmin", "Ylang-Ylang", "Meeresbrise",
 )
 CONFIRM_WAIT = 5.0  # s to wait for the 0x4A push after re-connect
 DEFAULT_RANGE = ((8, 0), (20, 0))  # used when "ganztägig" is switched off and no range is known

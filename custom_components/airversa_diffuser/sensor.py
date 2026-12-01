@@ -15,7 +15,7 @@ from .protocol import days_to_text, range_text, slot_summary
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, add: AddEntitiesCallback) -> None:
     d = hass.data[DOMAIN][entry.entry_id]
-    add([AirversaLastUpdate(d), AirversaSchedules(d)])
+    add([AirversaLastUpdate(d), AirversaSchedules(d), AirversaOil(d, "total", "Öl gesamt"), AirversaOil(d, "rest", "Öl Rest")])
 
 
 class AirversaLastUpdate(AirversaEntity, SensorEntity):
@@ -65,3 +65,21 @@ class AirversaSchedules(AirversaEntity, SensorEntity):
                 "roh": self._d.slots[n].hex(),
             }
         return out
+
+
+class AirversaOil(AirversaEntity, SensorEntity):
+    """Raw 0x4B values. UNCONFIRMED: bytes 2-3 = total, 4-5 = rest; no unit invented."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, d, key: str, name: str) -> None:
+        super().__init__(d, f"oil_{key}")
+        self._key, self._attr_name = key, name
+
+    @property
+    def available(self) -> bool:
+        return self._d.fresh and getattr(self._d, f"oil_{self._key}") is not None
+
+    @property
+    def native_value(self):
+        return getattr(self._d, f"oil_{self._key}")

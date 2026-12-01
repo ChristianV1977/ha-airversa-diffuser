@@ -48,7 +48,6 @@ from .const import (
     LOCK_WAIT,
     CONNECT_BUDGET,
     NAME_BYTES,
-    OIL_OFFSET,
     CONFIRM_WAIT,
     DEFAULT_RANGE,
     SLOTS,
@@ -97,6 +96,9 @@ class AirversaDiffuser:
         self.oil_name: str | None = None
         self.oil_raw: bytes | None = None
         self.oil_custom: str = ""
+        self.oil_total: int | None = None  # raw 0x4B values, unit unknown
+        self.oil_rest: int | None = None
+        self._acks: set[int] = set()
 
         self._listeners: set[CALLBACK_TYPE] = set()
         # cached values (persisted in Store, survive HA restart)
@@ -173,10 +175,10 @@ class AirversaDiffuser:
             _LOGGER.warning("%s: cache not loaded: %s", self.address, err)
 
     def _set_name(self, raw: bytes) -> None:
-        self.name_raw, self.device_name = raw, decode_name(raw[4:])
+        self.name_raw, self.device_name = raw, decode_name(raw[1:1 + NAME_BYTES])  # push 0x42: name from byte 1 (live 29.11.: SP2ANA_7F00013C)
 
     def _set_oil(self, raw: bytes) -> None:
-        self.oil_raw, self.oil_name = raw, decode_name(raw[OIL_OFFSET:OIL_OFFSET + NAME_BYTES])
+        self.oil_raw, self.oil_name = raw, decode_name(raw[1:1 + NAME_BYTES])  # 0x48 = [48][16 B name, zero padded] (live 29.11.)
 
     def _record(self, action: str, err: Exception | None = None) -> None:
         self.last_op = {
@@ -572,21 +574,24 @@ class AirversaDiffuser:
         await self.async_write_slots({n: {"create": on_off}}, action=f"Zeitplan {n} anlegen")
 
     # ---------------------------------------------------- device name / oil
-    async def _write_text(self, key: int, head: int, off: int, text: str, get, action: str) -> None:
-        """RMW of a name frame: header bytes copied from the push, text UTF-8 padded to NAME_BYTES."""
+    async def _write_text(self, key: int, head: int, text: str, get, action: str) -> None:
+        """Name frame symmetric to the push: [head][16 B UTF-8, zero padded] (no header bytes; live 29.11.).
+
+        Success = new push shows the text OR the device acked with head|0x80 (0xA2 / 0xA8).
+        """
         self._gate()
         try:
             async with self._session(action):
-                if key not in self._fresh:
-                    await self._await_quiet()
-                raw = self.name_raw if key == 0x42 else self.oil_raw
-                if key not in self._fresh or raw is None:
-                    raise HomeAssistantError(f"{action}: Wert wurde nicht gelesen (Gerät sendet 0x{key:02X} nicht?)")
                 want = decode_name(encode_name(text, NAME_BYTES))
-                await self._write(bytes([head]) + raw[1:off] + encode_name(text, NAME_BYTES))
-                missing = await self._confirm({key})
-                if missing or get() != want:
-                    raise HomeAssistantError(f"{action}: Schreiben vom Diffusor nicht bestätigt")
+                self._acks.discard(head | 0x80)
+                await self._write(bytes([head]) + encode_name(text, NAME_BYTES))
+                await self._confirm({key})
+                if get() != want:
+                    if (head | 0x80) not in self._acks:
+                        raise HomeAssistantError(f"{action}: Schreiben vom Diffusor nicht bestätigt")
+                    # acked but no fresh push: take the written value into the cache
+                    (self._set_name if key == 0x42 else self._set_oil)(bytes([key]) + encode_name(text, NAME_BYTES))
+                    self._touch()
         except HomeAssistantError as err:
             self._record(action, err)
             raise
@@ -594,10 +599,10 @@ class AirversaDiffuser:
             self._record(action)
 
     async def async_set_device_name(self, text: str) -> None:
-        await self._write_text(0x42, 0x22, 4, text, lambda: self.device_name, "Gerätename schreiben")
+        await self._write_text(0x42, 0x22, text, lambda: self.device_name, "Gerätename schreiben")
 
     async def async_set_oil_name(self, text: str) -> None:
-        await self._write_text(0x48, 0x28, OIL_OFFSET, text, lambda: self.oil_name, "Duftöl schreiben")
+        await self._write_text(0x48, 0x28, text, lambda: self.oil_name, "Duftöl schreiben")
 
     async def async_pause_schedules(self) -> None:
         """Switch all active slots off, remembering them by content (not by index); one session."""
@@ -696,18 +701,26 @@ class AirversaDiffuser:
             if running != self._is_on:
                 self._is_on = running
             self._notify_listeners()
-        elif head == 0x42 and len(payload) > 4:
+        elif head == 0x42 and len(payload) > 1:
             self._set_name(payload)
             self._fresh.add(0x42)
             self._touch()
             self._notify_listeners()
-        elif head == 0x48 and len(payload) > OIL_OFFSET:
+        elif head == 0x48 and len(payload) > 1:
             self._set_oil(payload)
             self._fresh.add(0x48)
             self._touch()
             self._notify_listeners()
-        elif head in (0x43, 0x4B):
-            _LOGGER.info("%s: push 0x%02X len=%d (fill level / battery, not evaluated)", self.address, head, len(payload))
+        elif head == 0x4B and len(payload) >= 6:
+            # UNCONFIRMED reading: 4b 00 01 90 01 90 -> bytes 2-3 = oil total, 4-5 = oil rest (u16 BE; unit unknown)
+            self.oil_total = int.from_bytes(payload[2:4], "big")
+            self.oil_rest = int.from_bytes(payload[4:6], "big")
+            self._touch()
+            self._notify_listeners()
+        elif head in (0x43, 0x50):
+            _LOGGER.info("%s: push 0x%02X %s (not evaluated)", self.address, head, payload.hex())
+        elif head in (0xA2, 0xA8):  # device ack of a name write (CMD|0x80, protocol doc)
+            self._acks.add(head)
         elif head == 0x4A and len(payload) >= 14 and 1 <= payload[5] <= SLOTS:
             self.slots[payload[5]] = payload
             self._fresh.add(payload[5])
