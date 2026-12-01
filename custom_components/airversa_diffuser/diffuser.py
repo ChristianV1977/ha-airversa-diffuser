@@ -48,12 +48,13 @@ class AirversaDiffuser:
     """Maintains one always-on BLE connection to a single diffuser."""
 
     def __init__(
-        self, hass: HomeAssistant, address: str, keepalive: float
+        self, hass: HomeAssistant, address: str, keepalive: float, enabled: bool = True
     ) -> None:
         """Initialise the connection manager."""
         self.hass = hass
         self.address = address.upper()
         self.keepalive = keepalive
+        self.enabled = enabled  # BLE link wanted (persisted in entry options)
 
         self._client: BleakClientWithServiceCache | None = None
         self._run_task: asyncio.Task | None = None
@@ -99,9 +100,21 @@ class AirversaDiffuser:
     async def async_start(self) -> None:
         """Start the background connection task."""
         self._stop.clear()
+        if not self.enabled:
+            return
         self._run_task = self.hass.async_create_background_task(
             self._run(), name=f"airversa_diffuser[{self.address}]"
         )
+
+    async def async_set_enabled(self, enabled: bool) -> None:
+        """Release the single BLE client slot (False) or reconnect (True)."""
+        if enabled == self.enabled:
+            return
+        self.enabled = enabled
+        if enabled:
+            await self.async_start()
+        else:
+            await self.async_stop()
 
     async def async_stop(self) -> None:
         """Stop the background task and tear down any live connection."""

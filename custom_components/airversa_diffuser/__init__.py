@@ -8,7 +8,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ADDRESS, Platform
 from homeassistant.core import HomeAssistant
 
-from .const import CONF_KEEPALIVE, DEFAULT_KEEPALIVE, DOMAIN
+from .const import CONF_BLUETOOTH, CONF_KEEPALIVE, DEFAULT_KEEPALIVE, DOMAIN
 from .diffuser import AirversaDiffuser
 
 _LOGGER = logging.getLogger(__name__)
@@ -21,7 +21,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     address: str = entry.data[CONF_ADDRESS]
     keepalive: float = entry.options.get(CONF_KEEPALIVE, DEFAULT_KEEPALIVE)
 
-    diffuser = AirversaDiffuser(hass, address, keepalive)
+    diffuser = AirversaDiffuser(
+        hass, address, keepalive, entry.options.get(CONF_BLUETOOTH, True)
+    )
     await diffuser.async_start()
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = diffuser
@@ -41,5 +43,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Reload the entry when its options change."""
+    """Reload the entry when options other than the BLE switch change."""
+    diffuser = hass.data[DOMAIN].get(entry.entry_id)
+    if diffuser and entry.options.get(CONF_KEEPALIVE, DEFAULT_KEEPALIVE) == diffuser.keepalive:
+        return
     await hass.config_entries.async_reload(entry.entry_id)

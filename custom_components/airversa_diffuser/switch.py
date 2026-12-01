@@ -10,7 +10,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN
+from .const import CONF_BLUETOOTH, DOMAIN
 from .diffuser import AirversaDiffuser
 
 
@@ -22,7 +22,7 @@ async def async_setup_entry(
     """Set up the diffuser switch from a config entry."""
     diffuser: AirversaDiffuser = hass.data[DOMAIN][entry.entry_id]
     async_add_entities(
-        [AirversaDiffuserSwitch(diffuser, entry), AirversaFanSwitch(diffuser, entry)]
+        [AirversaDiffuserSwitch(diffuser, entry), AirversaFanSwitch(diffuser, entry), AirversaBluetoothSwitch(diffuser, entry)]
     )
 
 
@@ -95,3 +95,36 @@ class AirversaFanSwitch(AirversaDiffuserSwitch):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._diffuser.async_set_fan(False)
+
+
+class AirversaBluetoothSwitch(AirversaDiffuserSwitch):
+    """Release/take the single BLE client slot (e.g. for the Sleekpoint app)."""
+
+    _attr_name = "Bluetooth"
+    _attr_icon = "mdi:bluetooth"
+
+    def __init__(self, diffuser: AirversaDiffuser, entry: ConfigEntry) -> None:
+        super().__init__(diffuser, entry)
+        self._entry = entry
+        self._attr_unique_id = f"{diffuser.address}_bluetooth"
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def is_on(self) -> bool:
+        return self._diffuser.enabled
+
+    async def _set(self, on: bool) -> None:
+        self.hass.config_entries.async_update_entry(
+            self._entry, options={**self._entry.options, CONF_BLUETOOTH: on}
+        )
+        await self._diffuser.async_set_enabled(on)
+        self.async_write_ha_state()
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._set(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._set(False)

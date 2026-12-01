@@ -8,6 +8,7 @@ DOMAIN = "airversa_diffuser"
 CONF_ADDRESS = "address"
 CONF_NAME = "name"
 CONF_KEEPALIVE = "keepalive_seconds"
+CONF_BLUETOOTH = "bluetooth_enabled"
 
 DEFAULT_KEEPALIVE = 2.0
 
