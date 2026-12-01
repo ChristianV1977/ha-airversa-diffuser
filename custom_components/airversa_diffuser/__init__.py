@@ -6,14 +6,19 @@ import logging
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ADDRESS, Platform
-from homeassistant.core import HomeAssistant
+from datetime import timedelta
 
-from .const import CONF_BLUETOOTH, CONF_KEEPALIVE, DEFAULT_KEEPALIVE, DOMAIN
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
+
+from .const import (
+    CONF_KEEP, CONF_KEEPALIVE, CONF_SCHEDULE_WRITE, DEFAULT_KEEPALIVE, DOMAIN, STATUS_INTERVAL_MIN,
+)
 from .diffuser import AirversaDiffuser
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS: list[Platform] = [Platform.SWITCH, Platform.NUMBER]
+PLATFORMS: list[Platform] = [Platform.SWITCH, Platform.NUMBER, Platform.SENSOR, Platform.TIME, Platform.TEXT]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -22,13 +27,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     keepalive: float = entry.options.get(CONF_KEEPALIVE, DEFAULT_KEEPALIVE)
 
     diffuser = AirversaDiffuser(
-        hass, address, keepalive, entry.options.get(CONF_BLUETOOTH, True)
+        hass, address, keepalive,
+        entry.options.get(CONF_KEEP, False), entry.options.get(CONF_SCHEDULE_WRITE, False),
     )
     await diffuser.async_start()
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = diffuser
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.async_on_unload(
+        async_track_time_interval(hass, diffuser.async_status_check, timedelta(minutes=STATUS_INTERVAL_MIN))
+    )
+    entry.async_on_unload(async_call_later(hass, 30, diffuser.async_status_check))
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True
 

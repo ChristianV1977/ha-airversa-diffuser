@@ -34,3 +34,12 @@ DEVICE_WAIT_TIMEOUT = 60.0  # seconds to wait for an advertisement before retryi
 RECONNECT_DELAY = 5.0  # seconds between reconnect attempts
 HANDSHAKE_SETTLE = 0.3  # pause after start_notify before handshake
 KEEPALIVE_SETTLE = 0.5  # pause after handshake before first keepalive
+
+# --- Phase E: on-demand BLE + device schedules ---
+CONF_KEEP = "keep_connection"  # True = permanent link (old behaviour), default False
+CONF_SCHEDULE_WRITE = "schedule_write"  # gate for writing slots 1-5, default False
+IDLE_AFTER = 60.0  # s after the last command until disconnect
+STATUS_INTERVAL_MIN = 15
+STALE_AFTER_H = 2  # entities stay available this long after last contact
+CONNECT_BACKOFF = (0.0, 3.0, 8.0)  # 3 attempts
+SLOTS = 5

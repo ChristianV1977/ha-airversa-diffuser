@@ -1,0 +1,66 @@
+"""Sensors: last successful status response, schedule overview."""
+
+from __future__ import annotations
+
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+
+from .const import DOMAIN, SLOTS
+from .entity import AirversaEntity
+from .protocol import days_to_text
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, add: AddEntitiesCallback) -> None:
+    d = hass.data[DOMAIN][entry.entry_id]
+    add([AirversaLastUpdate(d), AirversaSchedules(d)])
+
+
+class AirversaLastUpdate(AirversaEntity, SensorEntity):
+    _attr_name = "Letztes Update"
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, d) -> None:
+        super().__init__(d, "last_update")
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def native_value(self):
+        return self._d.last_contact
+
+
+class AirversaSchedules(AirversaEntity, SensorEntity):
+    """State = number of active slots; attributes = all 5 slots as read."""
+
+    _attr_name = "Zeitpläne"
+    _attr_icon = "mdi:calendar-clock"
+
+    def __init__(self, d) -> None:
+        super().__init__(d, "schedules")
+
+    @property
+    def native_value(self) -> int:
+        return sum(1 for n in range(1, SLOTS + 1) if (s := self._d.slot_info(n)) and s["active"])
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        out = {}
+        for n in range(1, SLOTS + 1):
+            s = self._d.slot_info(n)
+            if s is None:
+                out[f"zeitplan_{n}"] = "nicht gelesen"
+                continue
+            out[f"zeitplan_{n}"] = {
+                "belegt": s["occupied"], "aktiv": s["active"], "luefter": s["fan"],
+                "start": "%02d:%02d" % s["start"], "ende": "%02d:%02d" % s["end"],
+                "tage": days_to_text(s["days"]), "work_mode": s["work_mode"],
+                "spruehen_s": s.get("on"), "pause_s": s.get("off"),
+                "roh": self._d.slots[n].hex(),
+            }
+        return out

@@ -10,8 +10,11 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import CONF_BLUETOOTH, DOMAIN
+from homeassistant.const import EntityCategory
+
+from .const import CONF_KEEP, CONF_SCHEDULE_WRITE, DOMAIN, SLOTS
 from .diffuser import AirversaDiffuser
+from .entity import AirversaSlotEntity
 
 
 async def async_setup_entry(
@@ -22,7 +25,8 @@ async def async_setup_entry(
     """Set up the diffuser switch from a config entry."""
     diffuser: AirversaDiffuser = hass.data[DOMAIN][entry.entry_id]
     async_add_entities(
-        [AirversaDiffuserSwitch(diffuser, entry), AirversaFanSwitch(diffuser, entry), AirversaBluetoothSwitch(diffuser, entry)]
+        [AirversaDiffuserSwitch(diffuser, entry), AirversaFanSwitch(diffuser, entry), AirversaBluetoothSwitch(diffuser, entry), AirversaWriteGateSwitch(diffuser, entry)]
+        + [AirversaSlotSwitch(diffuser, n, k) for n in range(1, SLOTS + 1) for k in ('active', 'fan')]
     )
 
 
@@ -47,8 +51,8 @@ class AirversaDiffuserSwitch(SwitchEntity):
 
     @property
     def available(self) -> bool:
-        """Return True while a live BLE link is held."""
-        return self._diffuser.connected
+        """Available while cached data is younger than 2 h."""
+        return self._diffuser.fresh
 
     @property
     def is_on(self) -> bool | None:
@@ -98,9 +102,9 @@ class AirversaFanSwitch(AirversaDiffuserSwitch):
 
 
 class AirversaBluetoothSwitch(AirversaDiffuserSwitch):
-    """Release/take the single BLE client slot (e.g. for the Sleekpoint app)."""
+    """'Verbindung halten': on = permanent link, off = on demand (default)."""
 
-    _attr_name = "Bluetooth"
+    _attr_name = "Verbindung halten"  # entity_id stays (unique_id *_bluetooth)
     _attr_icon = "mdi:bluetooth"
 
     def __init__(self, diffuser: AirversaDiffuser, entry: ConfigEntry) -> None:
@@ -114,13 +118,13 @@ class AirversaBluetoothSwitch(AirversaDiffuserSwitch):
 
     @property
     def is_on(self) -> bool:
-        return self._diffuser.enabled
+        return self._diffuser.keep
 
     async def _set(self, on: bool) -> None:
         self.hass.config_entries.async_update_entry(
-            self._entry, options={**self._entry.options, CONF_BLUETOOTH: on}
+            self._entry, options={**self._entry.options, CONF_KEEP: on}
         )
-        await self._diffuser.async_set_enabled(on)
+        await self._diffuser.async_set_keep(on)
         self.async_write_ha_state()
 
     async def async_turn_on(self, **kwargs: Any) -> None:
@@ -128,3 +132,46 @@ class AirversaBluetoothSwitch(AirversaDiffuserSwitch):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._set(False)
+
+
+class AirversaWriteGateSwitch(AirversaBluetoothSwitch):
+    """Gate: schedule slots may only be written while this is on."""
+
+    _attr_name = "Zeitplan-Schreiben freigeben"
+    _attr_icon = "mdi:lock-open-outline"
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, diffuser: AirversaDiffuser, entry: ConfigEntry) -> None:
+        super().__init__(diffuser, entry)
+        self._attr_unique_id = f"{diffuser.address}_schedule_write"
+
+    @property
+    def is_on(self) -> bool:
+        return self._diffuser.write_enabled
+
+    async def _set(self, on: bool) -> None:
+        self.hass.config_entries.async_update_entry(
+            self._entry, options={**self._entry.options, CONF_SCHEDULE_WRITE: on}
+        )
+        self._diffuser.write_enabled = on
+        self.async_write_ha_state()
+
+
+class AirversaSlotSwitch(AirversaSlotEntity, SwitchEntity):
+    """Zeitplan N aktiv / Lüfter."""
+
+    def __init__(self, d: AirversaDiffuser, n: int, key: str) -> None:
+        super().__init__(d, n, key, "aktiv" if key == "active" else "Lüfter")
+        self._key = key
+        self._attr_icon = "mdi:calendar-check" if key == "active" else "mdi:fan-clock"
+
+    @property
+    def is_on(self) -> bool | None:
+        i = self.info
+        return None if i is None else i[self._key]
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._d.async_write_slot(self._n, **{self._key: True})
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._d.async_write_slot(self._n, **{self._key: False})

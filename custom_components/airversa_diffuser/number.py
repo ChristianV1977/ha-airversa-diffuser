@@ -11,6 +11,8 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
 from .diffuser import AirversaDiffuser
+from .entity import AirversaSlotEntity
+from .const import SLOTS
 
 
 async def async_setup_entry(
@@ -19,6 +21,7 @@ async def async_setup_entry(
     d: AirversaDiffuser = hass.data[DOMAIN][entry.entry_id]
     async_add_entities(
         [AirversaTime(d, entry, "Sprühdauer", 0), AirversaTime(d, entry, "Pause", 1)]
+        + [AirversaSlotNumber(d, k, key) for k in range(1, SLOTS + 1) for key in ('on', 'off')]
     )
 
 
@@ -45,7 +48,7 @@ class AirversaTime(NumberEntity):
     @property
     def available(self) -> bool:
         # locked until slot 1 was read (read-modify-write base)
-        return self._d.connected and self._d.times is not None
+        return self._d.fresh and self._d.times is not None
 
     @property
     def native_value(self) -> float | None:
@@ -62,3 +65,30 @@ class AirversaTime(NumberEntity):
     @callback
     def _handle_update(self) -> None:
         self.async_write_ha_state()
+
+
+class AirversaSlotNumber(AirversaSlotEntity, NumberEntity):
+    """Zeitplan N Sprühen / Pause in seconds."""
+
+    _attr_native_unit_of_measurement = UnitOfTime.SECONDS
+    _attr_native_min_value = 1
+    _attr_native_max_value = 3600
+    _attr_native_step = 1
+    _attr_mode = NumberMode.BOX
+
+    def __init__(self, d: AirversaDiffuser, n: int, key: str) -> None:
+        super().__init__(d, n, key, "Sprühen" if key == "on" else "Pause")
+        self._key = key
+
+    @property
+    def available(self) -> bool:
+        i = self.info
+        return self._d.fresh and i is not None and "on" in i
+
+    @property
+    def native_value(self) -> float | None:
+        i = self.info
+        return None if i is None else i.get(self._key)
+
+    async def async_set_native_value(self, value: float) -> None:
+        await self._d.async_write_slot(self._n, **{self._key: int(value)})

@@ -1,0 +1,83 @@
+"""Pure frame helpers for schedule slots (no HA imports, unit-testable)."""
+
+from __future__ import annotations
+
+# shortcut: bit0 = Sunday is an assumption (time-sync uses 0 = Sunday); verify live
+DAYS = ("So", "Mo", "Di", "Mi", "Do", "Fr", "Sa")
+ALL_DAYS = 0x7F
+
+
+def parse_slot(p: bytes) -> dict | None:
+    """Parse a 0x4A push (or the normalised local copy) of one slot."""
+    if len(p) < 14 or p[0] != 0x4A:
+        return None
+    d = {
+        "aroma": p[1], "slot": p[5], "flags": p[6],
+        "occupied": bool(p[6] & 1), "active": bool(p[6] & 2), "fan": bool(p[6] & 4),
+        "start": (p[7], p[8]), "end": (p[9], p[10]), "days": p[11],
+        "work_mode": p[12], "grade": p[13],
+    }
+    if len(p) >= 18:
+        d["on"] = int.from_bytes(p[14:16], "big")
+        d["off"] = int.from_bytes(p[16:18], "big")
+    return d
+
+
+def days_to_text(mask: int) -> str:
+    if mask & ALL_DAYS == ALL_DAYS:
+        return "täglich"
+    return " ".join(n for i, n in enumerate(DAYS) if mask & (1 << i)) or "keine"
+
+
+def text_to_days(text: str) -> int:
+    t = text.strip().lower()
+    if t in ("täglich", "taeglich", "alle"):
+        return ALL_DAYS
+    names = {n.lower(): i for i, n in enumerate(DAYS)}
+    mask = 0
+    for tok in t.replace(",", " ").split():
+        if tok not in names:
+            raise ValueError(f"unknown weekday {tok!r}")
+        mask |= 1 << names[tok]
+    if not mask:
+        raise ValueError("no weekday given")
+    return mask
+
+
+def build_write(base: bytes, fan_total: bool, **ch) -> bytes:
+    """Read-modify-write: copy the pushed slot, change only the given fields.
+
+    ch keys: active, fan (bool), start, end ((h, m)), days (mask), on, off (s).
+    Returns the 0x2A frame (14 bytes, 18 with custom times).
+    """
+    if len(base) < 14:
+        raise ValueError("base slot too short")
+    f = bytearray(base)
+    f[0] = 0x2A
+    f[3] = (2 if fan_total else 0) | 1  # write layout differs from push byte3
+    f[4] = 0x00
+    if "active" in ch:
+        f[6] = (f[6] | 3) if ch["active"] else (f[6] & ~2)  # activating also marks occupied
+    if "fan" in ch:
+        f[6] = (f[6] | 4) if ch["fan"] else (f[6] & ~4)
+    if "start" in ch:
+        f[7], f[8] = ch["start"]
+    if "end" in ch:
+        f[9], f[10] = ch["end"]
+    if "days" in ch:
+        f[11] = ch["days"] & 0x7F
+    if "on" in ch or "off" in ch:
+        if len(f) < 18:
+            raise ValueError("device reports no custom times")
+        if "on" in ch:
+            f[14:16] = int(ch["on"]).to_bytes(2, "big")
+        if "off" in ch:
+            f[16:18] = int(ch["off"]).to_bytes(2, "big")
+        if f[12] == 0:
+            f[12] = 1  # ANA has no grades; app switches 0 -> 1 for own times
+    return bytes(f[:18] if len(base) >= 18 else f[:14])
+
+
+def local_copy(base: bytes, written: bytes) -> bytes:
+    """Normalise a written frame back to push layout (head 4A, original bytes 3/4)."""
+    return bytes([0x4A]) + written[1:3] + base[3:5] + written[5:]
