@@ -8,7 +8,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ADDRESS, Platform
 from datetime import timedelta
 
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
 
 from .const import (
@@ -18,7 +18,7 @@ from .diffuser import AirversaDiffuser
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS: list[Platform] = [Platform.SWITCH, Platform.NUMBER, Platform.SENSOR, Platform.TIME, Platform.TEXT]
+PLATFORMS: list[Platform] = [Platform.BUTTON, Platform.SWITCH, Platform.NUMBER, Platform.SENSOR, Platform.TIME, Platform.TEXT]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -31,6 +31,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry.options.get(CONF_KEEP, False), entry.options.get(CONF_SCHEDULE_WRITE, False),
     )
     await diffuser.async_start()
+    if not hass.services.has_service(DOMAIN, "pause_schedules"):
+        # acts on every configured diffuser (normally exactly one)
+        async def _pause(_: ServiceCall) -> None:
+            for d in list(hass.data[DOMAIN].values()):
+                await d.async_pause_schedules()
+
+        async def _resume(_: ServiceCall) -> None:
+            for d in list(hass.data[DOMAIN].values()):
+                await d.async_resume_schedules()
+
+        hass.services.async_register(DOMAIN, "pause_schedules", _pause)
+        hass.services.async_register(DOMAIN, "resume_schedules", _resume)
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = diffuser
 
@@ -49,6 +61,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok:
         diffuser: AirversaDiffuser = hass.data[DOMAIN].pop(entry.entry_id)
         await diffuser.async_stop()
+        if not hass.data[DOMAIN]:
+            hass.services.async_remove(DOMAIN, "pause_schedules")
+            hass.services.async_remove(DOMAIN, "resume_schedules")
     return unload_ok
 
 

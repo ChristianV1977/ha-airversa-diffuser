@@ -43,3 +43,6 @@ STATUS_INTERVAL_MIN = 15
 STALE_AFTER_H = 2  # entities stay available this long after last contact
 CONNECT_BACKOFF = (0.0, 3.0, 8.0)  # 3 attempts
 SLOTS = 5
+SESSION_BUDGET = 20.0  # s: lock wait + connect; then the command is aborted, never run late
+CONFIRM_WAIT = 5.0  # s to wait for the 0x4A push after re-connect
+DEFAULT_RANGE = ((8, 0), (20, 0))  # used when "ganztägig" is switched off and no range is known

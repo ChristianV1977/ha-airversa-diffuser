@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-# shortcut: bit0 = Sunday is an assumption (time-sync uses 0 = Sunday); verify live
+# bit0 = Sunday, confirmed live 29.11. (Mo/Mi/Fr = 0x2A)
 DAYS = ("So", "Mo", "Di", "Mi", "Do", "Fr", "Sa")
 ALL_DAYS = 0x7F
 
@@ -21,6 +21,22 @@ def parse_slot(p: bytes) -> dict | None:
         d["on"] = int.from_bytes(p[14:16], "big")
         d["off"] = int.from_bytes(p[16:18], "big")
     return d
+
+
+def is_allday(s: dict) -> bool:
+    """App convention for 'ganztägig': start = end = 00:00."""
+    return s["start"] == (0, 0) and s["end"] == (0, 0)
+
+
+def range_text(s: dict) -> str:
+    if is_allday(s):
+        return "ganztägig"
+    return "%02d:%02d-%02d:%02d" % (*s["start"], *s["end"])
+
+
+def content_key(s: dict) -> str:
+    """Index-independent identity of a slot, e.g. '10:00-11:00/Mo Mi Fr'."""
+    return f"{range_text(s)}/{days_to_text(s['days'])}"
 
 
 def days_to_text(mask: int) -> str:

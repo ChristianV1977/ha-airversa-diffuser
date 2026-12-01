@@ -15,6 +15,7 @@ from homeassistant.const import EntityCategory
 from .const import CONF_KEEP, CONF_SCHEDULE_WRITE, DOMAIN, SLOTS
 from .diffuser import AirversaDiffuser
 from .entity import AirversaSlotEntity
+from .protocol import is_allday
 
 
 async def async_setup_entry(
@@ -27,6 +28,7 @@ async def async_setup_entry(
     async_add_entities(
         [AirversaDiffuserSwitch(diffuser, entry), AirversaFanSwitch(diffuser, entry), AirversaBluetoothSwitch(diffuser, entry), AirversaWriteGateSwitch(diffuser, entry)]
         + [AirversaSlotSwitch(diffuser, n, k) for n in range(1, SLOTS + 1) for k in ('active', 'fan')]
+        + [AirversaAlldaySwitch(diffuser, n) for n in range(1, SLOTS + 1)]
     )
 
 
@@ -175,3 +177,23 @@ class AirversaSlotSwitch(AirversaSlotEntity, SwitchEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._d.async_write_slot(self._n, **{self._key: False})
+
+
+class AirversaAlldaySwitch(AirversaSlotEntity, SwitchEntity):
+    """Zeitplan N ganztägig (start = end = 00:00, as the app does it)."""
+
+    _attr_icon = "mdi:calendar-today"
+
+    def __init__(self, d: AirversaDiffuser, n: int) -> None:
+        super().__init__(d, n, "allday", "ganztägig")
+
+    @property
+    def is_on(self) -> bool | None:
+        i = self.info
+        return None if i is None else is_allday(i)
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._d.async_set_allday(self._n, True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._d.async_set_allday(self._n, False)

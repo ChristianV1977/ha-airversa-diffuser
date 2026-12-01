@@ -10,7 +10,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN, SLOTS
 from .entity import AirversaEntity
-from .protocol import days_to_text
+from .protocol import days_to_text, range_text
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, add: AddEntitiesCallback) -> None:
@@ -50,7 +50,7 @@ class AirversaSchedules(AirversaEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict:
-        out = {}
+        out = {"pausiert": self._d.paused}
         for n in range(1, SLOTS + 1):
             s = self._d.slot_info(n)
             if s is None:
@@ -58,6 +58,7 @@ class AirversaSchedules(AirversaEntity, SensorEntity):
                 continue
             out[f"zeitplan_{n}"] = {
                 "belegt": s["occupied"], "aktiv": s["active"], "luefter": s["fan"],
+                "zeitraum": range_text(s),
                 "start": "%02d:%02d" % s["start"], "ende": "%02d:%02d" % s["end"],
                 "tage": days_to_text(s["days"]), "work_mode": s["work_mode"],
                 "spruehen_s": s.get("on"), "pause_s": s.get("off"),
