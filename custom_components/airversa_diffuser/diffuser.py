@@ -179,10 +179,17 @@ class AirversaDiffuser:
         else:
             _LOGGER.debug("%s: RX %s", self.address, payload.hex())
         # ACK frames (head CMD|0x80) carry no state; app only checks the head byte.
-        if head == 0x4D and len(payload) > 1:
+        if head == 0x4D and len(payload) > 1 and self._is_on is None:
             # 0x4D push: byte1 bit0 = enable (protocol doc section 5).
             self._is_on = bool(payload[1] & 1)
             self._notify_listeners()
+        elif head == 0x59 and len(payload) > 2:
+            # 59 is the only push that tracks real runs (4D/4A come once at connect):
+            # byte2 low3 = program source, 0 = idle/off; measured 28.11. (09=spray, 01=pause).
+            running = (payload[2] & 7) != 0
+            if running != self._is_on:
+                self._is_on = running
+                self._notify_listeners()
         elif head == 0x4A and len(payload) >= 14 and payload[5] == 1:
             self.slot = payload
             self.fan = bool(payload[3] & 2)
@@ -206,6 +213,8 @@ class AirversaDiffuser:
     async def async_set_fan(self, on: bool) -> None:
         """Fan on/off (fixed variants from the app, aroma 1)."""
         await self._async_write(bytes.fromhex("2a01020" + ("3" if on else "1")))
+        self.fan = on  # no push follows (only aa01 ack); next 4A at connect corrects
+        self._notify_listeners()
 
     @property
     def times(self) -> tuple[int, int] | None:
@@ -231,6 +240,8 @@ class AirversaDiffuser:
         f[14:16] = spray.to_bytes(2, "big")
         f[16:18] = pause.to_bytes(2, "big")
         await self._async_write(bytes(f[:18]))
+        self.slot = bytes(f)  # no 4A push follows the write; keep local copy current
+        self._notify_listeners()
 
     async def _async_time_sync(self) -> None:
         n = dt_util.now()
@@ -309,6 +320,7 @@ class AirversaDiffuser:
         self._client = client
         self.slot = None
         self.reply = None
+        self._is_on = None
         try:
             await client.start_notify(CHAR_UUID, self._on_notify)
             await asyncio.sleep(HANDSHAKE_SETTLE)
