@@ -12,7 +12,7 @@ from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
 
 from .const import (
-    CONF_KEEP, CONF_KEEPALIVE, CONF_SCHEDULE_WRITE, DEFAULT_KEEPALIVE, DOMAIN, STATUS_INTERVAL_MIN,
+    CONF_KEEP, CONF_KEEPALIVE, CONF_SCHEDULE_WRITE, DEFAULT_KEEPALIVE, DOMAIN, OIL_TICK_MIN, STATUS_INTERVAL_MIN,
 )
 from .diffuser import AirversaDiffuser
 
@@ -53,6 +53,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry.async_on_unload(
         async_track_time_interval(hass, diffuser.async_status_check, timedelta(minutes=STATUS_INTERVAL_MIN))
     )
+    entry.async_on_unload(async_track_time_interval(hass, diffuser.oil_advance, timedelta(minutes=OIL_TICK_MIN)))
     entry.async_on_unload(async_call_later(hass, 30, diffuser.async_status_check))
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True

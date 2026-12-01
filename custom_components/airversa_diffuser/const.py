@@ -55,3 +55,12 @@ OILS = (
 )
 CONFIRM_WAIT = 5.0  # s to wait for the 0x4A push after re-connect
 DEFAULT_RANGE = ((8, 0), (20, 0))  # used when "ganztägig" is switched off and no range is known
+
+# --- Phase I: oil estimate (model, not a measurement) ---
+OIL_CAPACITY = 400  # mL tank; 0x4B bytes 2-3 report 400
+OIL_FALLBACK_CYCLE = (5, 120)  # spray/pause s when a slot reports no custom times
+# App calculator (Christian 29.11.): 5 s spray / 120 s pause / 8 h per day = 0.5 mL per day.
+# Spray seconds per day = 8 h * 5/125 = 1152 s -> k = 0.5 / 1152 = 0.000434 mL per spray second.
+# The app also says 400 mL last 744 days (= 0.538 mL/day, 7 % more than 0.5); it seems to round, we keep 0.5.
+OIL_ML_PER_SPRAY_S = 0.5 / (8 * 3600 * 5 / 125)
+OIL_TICK_MIN = 15

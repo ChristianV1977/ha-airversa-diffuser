@@ -20,7 +20,7 @@ import asyncio
 import logging
 from collections.abc import Callable
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from bleak.exc import BleakError
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
@@ -51,10 +51,13 @@ from .const import (
     CONFIRM_WAIT,
     DEFAULT_RANGE,
     SLOTS,
+    OIL_CAPACITY,
+    OIL_FALLBACK_CYCLE,
+    OIL_ML_PER_SPRAY_S,
 )
 from .protocol import (
     build_write, content_key, days_to_text, decode_name, encode_name, is_allday, local_copy,
-    parse_slot, range_text,
+    parse_fill, parse_slot, range_text, spray_seconds,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -96,9 +99,16 @@ class AirversaDiffuser:
         self.oil_name: str | None = None
         self.oil_raw: bytes | None = None
         self.oil_custom: str = ""
-        self.oil_total: int | None = None  # raw 0x4B values, unit unknown
+        self.oil_total: int | None = None  # 0x4B bytes 2-3 = tank capacity mL (400), app-managed
         self.oil_rest: int | None = None
         self._acks: set[int] = set()
+        self._clock = dt_util.now  # tests replace it
+        self.oil_est: float | None = None  # estimated mL (model, see const.OIL_ML_PER_SPRAY_S); None until "Nachgefüllt"
+        self._oil_ts: datetime | None = None  # naive local time up to which oil_est is integrated
+        self.fill_raw: bytes | None = None  # last 0x43 push (label + refill record the app wrote into the device)
+        self.fill: dict | None = None  # parse_fill() of it
+        self.fill_anchor: dict | None = None  # {time, amount, rest}: the refill record the model started from
+        self.op_counter: int | None = None  # raw 0x4E u32, diagnostics
 
         self._listeners: set[CALLBACK_TYPE] = set()
         # cached values (persisted in Store, survive HA restart)
@@ -156,6 +166,8 @@ class AirversaDiffuser:
             "ranges": {str(k): [list(v[0]), list(v[1])] for k, v in self.last_range.items()},
             "paused": self.paused, "name": self.name_raw.hex() if self.name_raw else None,
             "oil": self.oil_raw.hex() if self.oil_raw else None, "oil_custom": self.oil_custom,
+            "oil_est": self.oil_est, "oil_ts": None if self._oil_ts is None else self._oil_ts.isoformat(),
+            "fill": self.fill_raw.hex() if self.fill_raw else None, "fill_anchor": self.fill_anchor, "op_counter": self.op_counter,
             "last": None if self.last_contact is None else self.last_contact.isoformat(),
         }
 
@@ -169,6 +181,13 @@ class AirversaDiffuser:
             self._set_name(bytes.fromhex(d["name"])) if d.get("name") else None
             self._set_oil(bytes.fromhex(d["oil"])) if d.get("oil") else None
             self.oil_custom = d.get("oil_custom") or ""
+            self.oil_est = d.get("oil_est")
+            if d.get("fill"):
+                self.fill_raw = bytes.fromhex(d["fill"])
+                self.fill = parse_fill(self.fill_raw)
+            self.fill_anchor = d.get("fill_anchor")
+            self.op_counter = d.get("op_counter")
+            self._oil_ts = datetime.fromisoformat(d["oil_ts"]) if d.get("oil_ts") else None
             if d.get("last"):
                 self.last_contact = dt_util.parse_datetime(d["last"])
         except Exception as err:  # noqa: BLE001 - cache is optional
@@ -179,6 +198,55 @@ class AirversaDiffuser:
 
     def _set_oil(self, raw: bytes) -> None:
         self.oil_raw, self.oil_name = raw, decode_name(raw[1:1 + NAME_BYTES])  # 0x48 = [48][16 B name, zero padded] (live 29.11.)
+
+    # ---------------------------------------------------------- oil estimate
+    @property
+    def oil_capacity(self) -> int:
+        return self.oil_total or OIL_CAPACITY
+
+    @callback
+    def oil_advance(self, _now=None) -> None:
+        """Integrate spray seconds since the last call (current schedules, switch on, not paused). No BLE."""
+        if self.oil_est is None:
+            return
+        now = self._clock().replace(tzinfo=None)
+        t0, self._oil_ts = self._oil_ts, now
+        if t0 is None or now <= t0:
+            return
+        if self._is_on is not False and self.paused is None:
+            slots = [s for n in range(1, SLOTS + 1) if (s := self.slot_info(n))]
+            self.oil_est = max(0.0, self.oil_est - OIL_ML_PER_SPRAY_S * spray_seconds(slots, t0, now, OIL_FALLBACK_CYCLE))
+        self._store.async_delay_save(self._data, 5)
+        self._notify_listeners()
+
+    @callback
+    def _set_fill(self, raw: bytes) -> None:
+        """0x43 push. A new refill record (time or amount changed) restarts the model from the device values."""
+        self.fill_raw, self.fill = raw, parse_fill(raw)
+        _LOGGER.debug("%s: 0x43 raw=%s rest_raw=%s at %s", self.address, raw.hex(),
+                      None if self.fill is None else self.fill["rest"], dt_util.utcnow().isoformat(timespec="seconds"))
+        f, a = self.fill, self.fill_anchor
+        if f is not None and (a is None or a["time"] != f["time"].isoformat() or a["amount"] != f["amount"]):
+            self.fill_anchor = {"time": f["time"].isoformat(), "amount": f["amount"], "rest": f["rest"]}
+            self.oil_est = min(f["rest"] / 10, float(self.oil_capacity))
+            self._oil_ts = dt_util.as_local(f["time"]).replace(tzinfo=None)
+        self._store.async_delay_save(self._data, 5)
+        self._notify_listeners()
+
+    @property
+    def oil_level(self) -> tuple[float | None, str | None]:
+        """(mL, source). Device value once its rest has moved off the refill value, else the model."""
+        f, a = self.fill, self.fill_anchor
+        if f and a and f["rest"] != a["rest"] and 0 <= f["rest"] / 10 <= self.oil_capacity:
+            return f["rest"] / 10, "geraet"  # shortcut: rest/10 is a hypothesis (0.1 mL), check against the first real decrease
+        return (self.oil_est, "modell") if self.oil_est is not None else (None, None)
+
+    @property
+    def oil_per_day(self) -> float:
+        """mL per day (mean of the next 7 days) at the current schedules, switch state ignored."""
+        t0 = self._clock().replace(tzinfo=None)
+        slots = [s for n in range(1, SLOTS + 1) if (s := self.slot_info(n))]
+        return OIL_ML_PER_SPRAY_S * spray_seconds(slots, t0, t0 + timedelta(days=7), OIL_FALLBACK_CYCLE) / 7
 
     def _record(self, action: str, err: Exception | None = None) -> None:
         self.last_op = {
@@ -555,9 +623,11 @@ class AirversaDiffuser:
         return "-" if s is None else f"{range_text(s)} {days_to_text(s['days'])} aktiv={s['active']}"
 
     async def async_set_allday(self, n: int, on: bool) -> None:
-        """'ganztägig' = start = end = 00:00 (app convention); off restores the last known range."""
+        """'ganztägig' = start = end (app convention, any time); on keeps the current start, off restores the last range."""
         if on:
-            await self.async_write_slot(n, start=(0, 0), end=(0, 0))
+            cur = self.slot_info(n)
+            start = cur["start"] if cur else (0, 0)
+            await self.async_write_slot(n, start=start, end=start)
         else:
             s, e = self.last_range.get(n, DEFAULT_RANGE)
             await self.async_write_slot(n, start=s, end=e)
@@ -687,6 +757,7 @@ class AirversaDiffuser:
         else:
             _LOGGER.debug("%s: RX %s", self.address, payload.hex())
         if head in (0x4A, 0x4D, 0x59):
+            self.oil_advance()  # book the time up to now with the OLD state before the push changes it
             self._last_push = asyncio.get_running_loop().time()
         if head == 0x4D and len(payload) > 1 and not self._seen_4d:
             # first 0x4D per connection: byte1 bit0 = enable (protocol doc section 5)
@@ -717,7 +788,16 @@ class AirversaDiffuser:
             self.oil_rest = int.from_bytes(payload[4:6], "big")
             self._touch()
             self._notify_listeners()
-        elif head in (0x43, 0x50):
+        elif head == 0x4E and len(payload) >= 5:
+            # diagnostics: 4e 00 00 01 e1 -> u32 481 (meaning unknown, maybe runtime); for later calibration
+            self.op_counter = int.from_bytes(payload[1:5], "big")
+            _LOGGER.debug("%s: 0x4E counter=%d (u16=%d raw=%s) at %s", self.address, self.op_counter,
+                          int.from_bytes(payload[3:5], "big"), payload.hex(), dt_util.utcnow().isoformat(timespec="seconds"))
+            self._store.async_delay_save(self._data, 5)
+            self._notify_listeners()
+        elif head == 0x43:
+            self._set_fill(payload)
+        elif head == 0x50:
             _LOGGER.info("%s: push 0x%02X %s (not evaluated)", self.address, head, payload.hex())
         elif head in (0xA2, 0xA8):  # device ack of a name write (CMD|0x80, protocol doc)
             self._acks.add(head)

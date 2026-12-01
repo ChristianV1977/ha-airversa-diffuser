@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 # bit0 = Sunday, confirmed live 29.11. (Mo/Mi/Fr = 0x2A)
 DAYS = ("So", "Mo", "Di", "Mi", "Do", "Fr", "Sa")
 ALL_DAYS = 0x7F
@@ -24,8 +26,8 @@ def parse_slot(p: bytes) -> dict | None:
 
 
 def is_allday(s: dict) -> bool:
-    """App convention for 'ganztägig': start = end = 00:00."""
-    return s["start"] == (0, 0) and s["end"] == (0, 0)
+    """App convention (live 29.11.): ganztägig = start == end, any time of day (10:00-10:00 is all day too)."""
+    return s["start"] == s["end"]
 
 
 def range_text(s: dict) -> str:
@@ -132,3 +134,53 @@ def encode_name(text: str, size: int = 16) -> bytes:
 
 def decode_name(raw: bytes) -> str:
     return raw.split(b"\0", 1)[0].decode(errors="replace").strip()
+
+
+def spray_seconds(slots: list[dict], t0: datetime, t1: datetime, fallback: tuple[int, int] = (5, 120)) -> float:
+    """Spray seconds the active schedules produce between two NAIVE local times (t0 < t1).
+
+    Window = start..end (overnight if end < start), ganztägig = whole day; weekday bit0 = Sunday
+    of the day the window starts. Spray share = on / (on + off).
+    shortcut: overlapping slots are summed (the device may only spray once), fine while slots do not overlap.
+    """
+    total = 0.0
+    day = datetime.combine(t0.date(), datetime.min.time()) - timedelta(days=1)  # overnight windows start the day before
+    while day <= t1:
+        bit = (day.weekday() + 1) % 7
+        for s in slots:
+            if not (s["occupied"] and s["active"]) or not s["days"] & (1 << bit):
+                continue
+            if is_allday(s):
+                ws, we = day, day + timedelta(days=1)
+            else:
+                ws = day + timedelta(hours=s["start"][0], minutes=s["start"][1])
+                we = day + timedelta(hours=s["end"][0], minutes=s["end"][1])
+                if we < ws:
+                    we += timedelta(days=1)
+            ov = (min(we, t1) - max(ws, t0)).total_seconds()
+            on, off = (s["on"], s["off"]) if "on" in s else fallback
+            if ov > 0 and on + off > 0:
+                total += ov * on / (on + off)
+        day += timedelta(days=1)
+    return total
+
+
+def parse_fill(p: bytes) -> dict | None:
+    """Parse the 0x43 push: [43][label ...][u16 unknown][u32 refill time][u16 refill mL][u24 rest].
+
+    Live 29.11.: 43 32204f47 0009 6b0c2e00 0190 000fa0 -> label "2 OG", time 2026-11-29 13:52 UTC,
+    400 mL, rest raw 4000 (HYPOTHESIS: 0.1 mL = 400.0 mL). Parsed from the back so the label may vary
+    in length. A bare 0x43 (nothing refilled yet) or an implausible time gives None.
+    """
+    if len(p) < 12 or p[0] != 0x43:
+        return None
+    ts = int.from_bytes(p[-9:-5], "big")
+    if not 1577836800 <= ts <= 4102444800:  # 2020..2100
+        return None
+    return {
+        "label": p[1:-11].rstrip(b"\0").decode("utf-8", "replace").strip(),
+        "unknown": int.from_bytes(p[-11:-9], "big"),
+        "time": datetime.fromtimestamp(ts, timezone.utc),
+        "amount": int.from_bytes(p[-5:-3], "big"),
+        "rest": int.from_bytes(p[-3:], "big"),
+    }

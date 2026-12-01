@@ -180,7 +180,7 @@ class AirversaSlotSwitch(AirversaSlotEntity, SwitchEntity):
 
 
 class AirversaAlldaySwitch(AirversaSlotEntity, SwitchEntity):
-    """Zeitplan N ganztägig (start = end = 00:00, as the app does it)."""
+    """Zeitplan N ganztägig (start = end, any time, as the app does it)."""
 
     _attr_icon = "mdi:calendar-today"
 
