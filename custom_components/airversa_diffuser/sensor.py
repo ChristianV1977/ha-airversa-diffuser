@@ -106,7 +106,10 @@ class AirversaOilEst(AirversaEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict:
-        return {"quelle": self._d.oil_level[1]}
+        a = {"quelle": self._d.oil_level[1]}
+        if self._key == "days" and self._d.oil_per_day <= 0:
+            a["grund"] = "pausiert" if self._d.paused is not None else "kein aktiver Zeitplan"  # why unknown (#1029)
+        return a
 
     @property
     def native_value(self):
@@ -166,7 +169,7 @@ class AirversaCounter(AirversaEntity, SensorEntity):
 
     @property
     def available(self) -> bool:
-        return self._d.op_counter is not None
+        return self._d.fresh and self._d.op_counter is not None  # BLE outage > STALE_AFTER_H -> unavailable (#1029)
 
     @property
     def native_value(self):

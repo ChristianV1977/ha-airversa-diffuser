@@ -1,3 +1,8 @@
+> **Fork-Hinweis (VCR-Home):** Dies ist ein gepflegter Fork von
+> [ajachierno/ha-airversa-diffuser-int](https://github.com/ajachierno/ha-airversa-diffuser-int) (MIT, v2.0.1) mit Patches A-J
+> (Gerätezeitpläne, BLE nur bei Bedarf, Ölstand über Sprühzähler, Modell ANA). Nicht über HACS installieren,
+> sondern mit `deploy.sh`. Updates siehe `UPSTREAM.md`.
+
 # Airversa Scenta Diffuser — Home Assistant Integration
 
 A custom Home Assistant **integration** for the **Airversa Scenta** BLE diffuser
