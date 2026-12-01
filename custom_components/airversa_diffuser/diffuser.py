@@ -28,8 +28,6 @@ from homeassistant.components import bluetooth
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 
 from .const import (
-    ACK_OFF,
-    ACK_ON,
     CHAR_UUID,
     CMD_OFF,
     CMD_ON,
@@ -156,13 +154,18 @@ class AirversaDiffuser:
     @callback
     def _on_notify(self, _char, data: bytearray) -> None:
         payload = bytes(data)
-        if payload == ACK_ON:
-            self._is_on = True
-            _LOGGER.debug("%s: ACK ON", self.address)
-            self._notify_listeners()
-        elif payload == ACK_OFF:
-            self._is_on = False
-            _LOGGER.debug("%s: ACK OFF", self.address)
+        if not payload:
+            return
+        head = payload[0]
+        # 0x8F = login reply: log only its length, never the raw bytes.
+        if head == 0x8F:
+            _LOGGER.debug("%s: RX login reply len=%d", self.address, len(payload))
+        else:
+            _LOGGER.debug("%s: RX %s", self.address, payload.hex())
+        # Legacy ACK frames (head CMD|0x80) carry no state; app only checks head.
+        if head == 0x4D and len(payload) > 1:
+            # 0x4D push: byte1 bit0 = enable (protocol doc section 5).
+            self._is_on = bool(payload[1] & 1)
             self._notify_listeners()
 
     @callback

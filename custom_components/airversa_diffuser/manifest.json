@@ -3,6 +3,10 @@
   "name": "Airversa Scenta Diffuser",
   "bluetooth": [
     {
+      "local_name": "SP2*",
+      "connectable": true
+    },
+    {
       "local_name": "SP3M*",
       "connectable": true
     },
