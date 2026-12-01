@@ -83,7 +83,7 @@ class AirversaSlotNumber(AirversaSlotEntity, NumberEntity):
     @property
     def available(self) -> bool:
         i = self.info
-        return self._d.fresh and i is not None and "on" in i
+        return self._d.fresh and i is not None and i["occupied"] and "on" in i
 
     @property
     def native_value(self) -> float | None:

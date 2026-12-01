@@ -63,7 +63,7 @@ def text_to_days(text: str) -> int:
 def build_write(base: bytes, fan_total: bool, **ch) -> bytes:
     """Read-modify-write: copy the pushed slot, change only the given fields.
 
-    ch keys: active, fan (bool), start, end ((h, m)), days (mask), on, off (s).
+    ch keys: delete (True), create ((on, off) s), active, fan (bool), start, end ((h, m)), days (mask), on, off (s).
     Returns the 0x2A frame (14 bytes, 18 with custom times).
     """
     if len(base) < 14:
@@ -72,6 +72,15 @@ def build_write(base: bytes, fan_total: bool, **ch) -> bytes:
     f[0] = 0x2A
     f[3] = (2 if fan_total else 0) | 1  # write layout differs from push byte3
     f[4] = 0x00
+    if ch.get("delete"):  # app: only bit 0x01 is cleared; we clear active as well
+        f[6] &= ~3
+    if ch.get("create"):  # occupied, inactive, all-day, daily, own times (on, off)
+        f[6] = 1
+        f[7:11] = bytes(4)
+        f[11] = ALL_DAYS
+        f[12] = 1
+        if len(f) >= 18:
+            f[14:16], f[16:18] = (int(v).to_bytes(2, "big") for v in ch["create"])
     if "active" in ch:
         f[6] = (f[6] | 3) if ch["active"] else (f[6] & ~2)  # activating also marks occupied
     if "fan" in ch:
@@ -97,3 +106,29 @@ def build_write(base: bytes, fan_total: bool, **ch) -> bytes:
 def local_copy(base: bytes, written: bytes) -> bytes:
     """Normalise a written frame back to push layout (head 4A, original bytes 3/4)."""
     return bytes([0x4A]) + written[1:3] + base[3:5] + written[5:]
+
+
+def slot_summary(s: dict) -> str:
+    """Short text, e.g. 'Mo Mi Fr 10-11 Uhr, 10/100 s'."""
+    if not s["occupied"]:
+        return "frei"
+    if is_allday(s):
+        r = "ganztägig"
+    else:
+        (h1, m1), (h2, m2) = s["start"], s["end"]
+        r = f"{h1}–{h2} Uhr" if m1 == m2 == 0 else "%d:%02d–%d:%02d Uhr" % (h1, m1, h2, m2)
+    t = f"{days_to_text(s['days'])} {r}"
+    if "on" in s:
+        t += f", {s['on']}/{s['off']} s"
+    return t + ("" if s["active"] else " (aus)")
+
+
+def encode_name(text: str, size: int = 16) -> bytes:
+    """UTF-8, cut at a character boundary to `size` bytes, zero padded."""
+    b = text.encode()[:size]
+    b = b.decode(errors="ignore").encode()  # drops a split trailing character
+    return b.ljust(size, b"\0")
+
+
+def decode_name(raw: bytes) -> str:
+    return raw.split(b"\0", 1)[0].decode(errors="replace").strip()

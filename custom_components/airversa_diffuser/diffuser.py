@@ -45,13 +45,17 @@ from .const import (
     KEEPALIVE,
     KEEPALIVE_SETTLE,
     RECONNECT_DELAY,
-    SESSION_BUDGET,
+    LOCK_WAIT,
+    CONNECT_BUDGET,
+    NAME_BYTES,
+    OIL_OFFSET,
     CONFIRM_WAIT,
     DEFAULT_RANGE,
     SLOTS,
 )
 from .protocol import (
-    build_write, content_key, days_to_text, is_allday, local_copy, parse_slot, range_text,
+    build_write, content_key, days_to_text, decode_name, encode_name, is_allday, local_copy,
+    parse_slot, range_text,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -85,7 +89,14 @@ class AirversaDiffuser:
         self._seen_4d = False
         self._t0 = 0.0  # loop time at connect start
         self._last_push = 0.0
-        self._fresh_slots: set[int] = set()
+        self._fresh: set[int] = set()  # slot numbers 1..5 and pushes 0x42 / 0x48 seen on this connection
+        self._busy: str | None = None  # name of the operation holding the session
+        self.last_op: dict | None = None
+        self.device_name: str | None = None
+        self.name_raw: bytes | None = None
+        self.oil_name: str | None = None
+        self.oil_raw: bytes | None = None
+        self.oil_custom: str = ""
 
         self._listeners: set[CALLBACK_TYPE] = set()
         # cached values (persisted in Store, survive HA restart)
@@ -141,7 +152,8 @@ class AirversaDiffuser:
             "is_on": self._is_on, "fan": self.fan, "custom": self.custom,
             "slots": {str(k): v.hex() for k, v in self.slots.items()},
             "ranges": {str(k): [list(v[0]), list(v[1])] for k, v in self.last_range.items()},
-            "paused": self.paused,
+            "paused": self.paused, "name": self.name_raw.hex() if self.name_raw else None,
+            "oil": self.oil_raw.hex() if self.oil_raw else None, "oil_custom": self.oil_custom,
             "last": None if self.last_contact is None else self.last_contact.isoformat(),
         }
 
@@ -152,10 +164,41 @@ class AirversaDiffuser:
             self.slots = {int(k): bytes.fromhex(v) for k, v in d.get("slots", {}).items()}
             self.last_range = {int(k): (tuple(v[0]), tuple(v[1])) for k, v in d.get("ranges", {}).items()}
             self.paused = d.get("paused")
+            self._set_name(bytes.fromhex(d["name"])) if d.get("name") else None
+            self._set_oil(bytes.fromhex(d["oil"])) if d.get("oil") else None
+            self.oil_custom = d.get("oil_custom") or ""
             if d.get("last"):
                 self.last_contact = dt_util.parse_datetime(d["last"])
         except Exception as err:  # noqa: BLE001 - cache is optional
             _LOGGER.warning("%s: cache not loaded: %s", self.address, err)
+
+    def _set_name(self, raw: bytes) -> None:
+        self.name_raw, self.device_name = raw, decode_name(raw[4:])
+
+    def _set_oil(self, raw: bytes) -> None:
+        self.oil_raw, self.oil_name = raw, decode_name(raw[OIL_OFFSET:OIL_OFFSET + NAME_BYTES])
+
+    def _record(self, action: str, err: Exception | None = None) -> None:
+        self.last_op = {
+            "zeit": dt_util.now().isoformat(timespec="seconds"), "aktion": action,
+            "ergebnis": "ok" if err is None else f"Fehler: {err}",
+        }
+        self._notify_listeners()
+
+    async def async_background(self, action: str, fn) -> None:
+        """Run a service operation after the service call returned; the result lands in last_op."""
+        self.last_op = {"zeit": dt_util.now().isoformat(timespec="seconds"), "aktion": action, "ergebnis": "läuft"}
+        self._notify_listeners()
+        try:
+            await fn()
+        except HomeAssistantError as err:
+            _LOGGER.warning("%s: %s failed: %s", self.address, action, err)
+            self._record(action, err)
+        except Exception as err:  # noqa: BLE001 - a background task must not die silently
+            _LOGGER.exception("%s: %s crashed", self.address, action)
+            self._record(action, err)
+        else:
+            self._record(action)
 
     @callback
     def _touch(self) -> None:
@@ -231,28 +274,31 @@ class AirversaDiffuser:
         self._notify_listeners()
 
     # --------------------------------------------------------------- session
-    async def _acquire_connected(self) -> None:
-        """Take the lock and make sure a link exists (cancel-safe)."""
-        await self._lock.acquire()
+    @asynccontextmanager
+    async def _session(self, name: str = "Vorgang", idle: float = IDLE_AFTER,
+                       lock_wait: float = LOCK_WAIT, connect_budget: float = CONNECT_BUDGET):
+        """Lock (own operation, `lock_wait` s) then link (`connect_budget` s); nothing runs late."""
         try:
+            await asyncio.wait_for(self._lock.acquire(), lock_wait)
+        except asyncio.TimeoutError as err:
+            raise HomeAssistantError(f"Eigener Vorgang läuft noch ({self._busy or 'Verbindung trennen'})") from err
+        try:
+            self._busy = name
             self._cancel_idle()
-            await self._ensure_connected()
+            try:
+                await asyncio.wait_for(self._ensure_connected(), connect_budget)
+            except asyncio.TimeoutError as err:
+                raise HomeAssistantError(
+                    f"Verbindung fehlgeschlagen: Zeitüberschreitung nach {connect_budget:.0f} s") from err
         except BaseException:
-            # also on budget timeout: drop a half-open link, free the lock
+            # drop a half-open link, free the lock
             try:
                 if not self.keep:
                     await self._async_close()
             finally:
+                self._busy = None
                 self._lock.release()
             raise
-
-    @asynccontextmanager
-    async def _session(self, idle: float = IDLE_AFTER, budget: float = SESSION_BUDGET):
-        """Lock + link within `budget` s (else abort, nothing runs later), disconnect `idle` s later."""
-        try:
-            await asyncio.wait_for(self._acquire_connected(), budget)
-        except asyncio.TimeoutError as err:
-            raise HomeAssistantError("Diffusor belegt (App verbunden?), bitte später erneut") from err
         try:
             yield
         finally:
@@ -272,6 +318,7 @@ class AirversaDiffuser:
                             idle, lambda: self.hass.async_create_task(_idle_close())
                         )
             finally:
+                self._busy = None
                 self._lock.release()
 
     async def _ensure_connected(self) -> None:
@@ -282,8 +329,9 @@ class AirversaDiffuser:
                 if self._connected:
                     return
                 await asyncio.sleep(1)
-            raise HomeAssistantError("Diffusor nicht verbunden (Dauerverbindung)")
+            raise HomeAssistantError("Verbindung fehlgeschlagen: Dauerverbindung steht nicht")
         last: Exception | None = None
+        advertised = True
         for delay in CONNECT_BACKOFF:
             await asyncio.sleep(delay)
             try:
@@ -293,9 +341,12 @@ class AirversaDiffuser:
                 raise
             except Exception as err:  # noqa: BLE001
                 last = err
-                _LOGGER.debug("%s: connect attempt failed: %s", self.address, err)
+                advertised = advertised and bluetooth.async_ble_device_from_address(
+                    self.hass, self.address, connectable=True) is not None
+                _LOGGER.warning("%s: connect attempt failed: %s", self.address, err)
                 await self._async_close()
-        raise HomeAssistantError(f"Diffusor nicht erreichbar (belegt oder ausser Reichweite): {last}")
+        hint = " (App vermutlich verbunden)" if advertised else ""
+        raise HomeAssistantError(f"Verbindung fehlgeschlagen: {last}{hint}")
 
     async def _async_open(self) -> None:
         """Connect, login (PIN frame from const), keepalive, time sync."""
@@ -307,7 +358,7 @@ class AirversaDiffuser:
         self._login_evt.clear()
         self._login_error = False
         self._seen_4d = False
-        self._fresh_slots = set()
+        self._fresh = set()
         self.reply = None
         client = await establish_connection(
             BleakClientWithServiceCache, device, self.address,
@@ -361,7 +412,7 @@ class AirversaDiffuser:
         if self.keep:
             return  # live link already delivers the pushes
         try:
-            async with self._session(idle=0):
+            async with self._session("Statusabfrage", idle=0):
                 await self._await_quiet()
             for n in sorted(self.slots):
                 _LOGGER.info("%s: slot %d: %s", self.address, n, self._slot_text(n))
@@ -392,19 +443,19 @@ class AirversaDiffuser:
             raise HomeAssistantError(f"Schreiben fehlgeschlagen: {err}") from err
 
     async def async_turn_on(self) -> None:
-        async with self._session():
+        async with self._session("Einschalten"):
             await self._write(CMD_ON)
         self._is_on = True  # 0x59 corrects while the link is up
         self._notify_listeners()
 
     async def async_turn_off(self) -> None:
-        async with self._session():
+        async with self._session("Ausschalten"):
             await self._write(CMD_OFF)
         self._is_on = False
         self._notify_listeners()
 
     async def async_set_fan(self, on: bool) -> None:
-        async with self._session():
+        async with self._session("Lüfter"):
             await self._write(bytes.fromhex("2a01020" + ("3" if on else "1")))
         self.fan = on  # no push follows (only aa01 ack); next connect corrects
         self._notify_listeners()
@@ -419,40 +470,70 @@ class AirversaDiffuser:
             on=cur[0] if spray is None else spray, off=cur[1] if pause is None else pause,
         )
 
-    async def async_write_slot(self, n: int, gate: bool = True, **ch) -> None:
-        """Read-modify-write of one slot; the cache changes only after the device confirms."""
-        if gate and not self.write_enabled:
+    def _gate(self) -> None:
+        if not self.write_enabled:
             raise HomeAssistantError("Zeitplan-Schreiben ist gesperrt (Schalter 'Zeitplan-Schreiben freigeben')")
-        try:
-            async with self._session():
-                if n not in self._fresh_slots:
-                    await self._await_quiet()
-                base = self.slots.get(n)
-                if n not in self._fresh_slots or base is None:
-                    raise HomeAssistantError(f"Zeitplan {n} wurde nicht gelesen, Schreiben abgebrochen")
-                try:
-                    frame = build_write(base, bool(self.fan), **ch)
-                except ValueError as err:
-                    raise HomeAssistantError(str(err)) from err
-                _LOGGER.info("%s: write slot %d %s", self.address, n, sorted(ch))
-                await self._write(frame)
-                expected = local_copy(base, frame)
-                if not await self._confirm_slot(n, expected):
-                    if n not in self._fresh_slots:  # no push at all: cache stays as before the write
-                        self.slots[n] = base
-                    _LOGGER.warning("%s: slot %d: write not confirmed by the device, cache unchanged", self.address, n)
-                    raise HomeAssistantError(f"Zeitplan {n}: Schreiben vom Diffusor nicht bestätigt")
-                self._store.async_delay_save(self._data, 5)
-        finally:
-            self._notify_listeners()  # entities fall back to the cached (old) value on failure
 
-    async def _confirm_slot(self, n: int, expected: bytes) -> bool:
-        """No read command exists: re-connect so the device pushes 0x4A again, compare.
+    async def async_write_slot(self, n: int, gate: bool = True, **ch) -> None:
+        await self.async_write_slots({n: ch}, gate=gate)
 
-        The push itself updates the cache (_on_notify); a mismatch is logged, the device value wins.
+    async def async_write_slots(self, changes, gate: bool = True, action: str = "Zeitplan schreiben") -> None:
+        """Bulk RMW in ONE session with ONE confirming re-connect.
+
+        `changes` = {slot: fields} or a callable(self) -> {slot: fields} evaluated inside the
+        session after the pushes arrived. All frames are built before the first one is sent;
+        the cache changes only through the device's own pushes.
         """
-        await asyncio.sleep(1.0)  # let the device store the frame
-        self._fresh_slots.discard(n)
+        if gate:
+            self._gate()
+        try:
+            async with self._session(action):
+                need = set(range(1, SLOTS + 1)) if callable(changes) else set(changes)
+                if not need <= self._fresh:
+                    await self._await_quiet()
+                ch = changes(self) if callable(changes) else changes
+                if callable(changes):
+                    await self._store.async_save(self._data())  # merker first (pause)
+                if not ch:
+                    return
+                frames, bases = {}, {}
+                for n, c in ch.items():
+                    bases[n] = self.slots.get(n)
+                    if n not in self._fresh or bases[n] is None:
+                        raise HomeAssistantError(f"Zeitplan {n} wurde nicht gelesen, Schreiben abgebrochen")
+                    try:
+                        frames[n] = build_write(bases[n], bool(self.fan), **c)
+                    except ValueError as err:
+                        raise HomeAssistantError(str(err)) from err
+                for i, (n, f) in enumerate(frames.items()):
+                    _LOGGER.info("%s: write slot %d %s", self.address, n, sorted(ch[n]))
+                    await self._write(f)
+                    if i < len(frames) - 1:
+                        await asyncio.sleep(0.3)
+                expected = {n: local_copy(bases[n], f) for n, f in frames.items()}
+                bad = await self._confirm(set(expected))
+                bad |= {n for n in expected if n not in bad and self.slots[n][5:] != expected[n][5:]}
+                for n in sorted(bad):
+                    _LOGGER.warning("%s: slot %d: write not confirmed, device reports %s", self.address, n, self._slot_text(n))
+                if bad:
+                    raise HomeAssistantError("Zeitplan %s: Schreiben vom Diffusor nicht bestätigt"
+                                             % ", ".join(map(str, sorted(bad))))
+                self._store.async_delay_save(self._data, 5)
+        except HomeAssistantError as err:
+            self._record(action, err)
+            raise
+        else:
+            self._record(action)
+        finally:
+            self._notify_listeners()  # entities fall back to the cached value on failure
+
+    async def _confirm(self, keys: set[int]) -> set[int]:
+        """No read command exists: re-connect once so the device pushes again; returns keys that never came.
+
+        The pushes themselves update the cache (_on_notify); the caller compares.
+        """
+        await asyncio.sleep(1.0)  # let the device store the frames
+        self._fresh -= keys
         await self._async_close()
         if not self.keep:  # keep=True: the run loop reconnects by itself
             try:
@@ -460,19 +541,12 @@ class AirversaDiffuser:
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("%s: re-connect for confirmation failed: %s", self.address, err)
                 await self._async_close()
-                return False
+                return set(keys)
         loop = asyncio.get_running_loop()
         end = loop.time() + CONFIRM_WAIT + (RECONNECT_DELAY + 5 if self.keep else 0)
-        while n not in self._fresh_slots:
-            if loop.time() > end:
-                return False
+        while not keys <= self._fresh and loop.time() < end:
             await asyncio.sleep(0.25)
-        got = self.slots[n]
-        if got[5:] != expected[5:]:
-            _LOGGER.warning("%s: slot %d: device reports %s, expected %s", self.address, n,
-                            self._slot_text(n), self._text_of(expected))
-            return False
-        return True
+        return keys - self._fresh
 
     def _text_of(self, raw: bytes) -> str:
         s = parse_slot(raw)
@@ -486,40 +560,88 @@ class AirversaDiffuser:
             s, e = self.last_range.get(n, DEFAULT_RANGE)
             await self.async_write_slot(n, start=s, end=e)
 
+    async def async_delete_slot(self, n: int) -> None:
+        await self.async_write_slots({n: {"delete": True}}, action=f"Zeitplan {n} löschen")
+
+    async def async_create_slot(self, n: int) -> None:
+        """Only for free slots; own times like slot 1 (if occupied), else 10/60 s."""
+        if (s := self.slot_info(n)) and s["occupied"]:
+            raise HomeAssistantError(f"Zeitplan {n} ist bereits belegt")
+        s1 = self.slot_info(1)
+        on_off = (s1["on"], s1["off"]) if s1 and s1["occupied"] and "on" in s1 else (10, 60)
+        await self.async_write_slots({n: {"create": on_off}}, action=f"Zeitplan {n} anlegen")
+
+    # ---------------------------------------------------- device name / oil
+    async def _write_text(self, key: int, head: int, off: int, text: str, get, action: str) -> None:
+        """RMW of a name frame: header bytes copied from the push, text UTF-8 padded to NAME_BYTES."""
+        self._gate()
+        try:
+            async with self._session(action):
+                if key not in self._fresh:
+                    await self._await_quiet()
+                raw = self.name_raw if key == 0x42 else self.oil_raw
+                if key not in self._fresh or raw is None:
+                    raise HomeAssistantError(f"{action}: Wert wurde nicht gelesen (Gerät sendet 0x{key:02X} nicht?)")
+                want = decode_name(encode_name(text, NAME_BYTES))
+                await self._write(bytes([head]) + raw[1:off] + encode_name(text, NAME_BYTES))
+                missing = await self._confirm({key})
+                if missing or get() != want:
+                    raise HomeAssistantError(f"{action}: Schreiben vom Diffusor nicht bestätigt")
+        except HomeAssistantError as err:
+            self._record(action, err)
+            raise
+        else:
+            self._record(action)
+
+    async def async_set_device_name(self, text: str) -> None:
+        await self._write_text(0x42, 0x22, 4, text, lambda: self.device_name, "Gerätename schreiben")
+
+    async def async_set_oil_name(self, text: str) -> None:
+        await self._write_text(0x48, 0x28, OIL_OFFSET, text, lambda: self.oil_name, "Duftöl schreiben")
+
     async def async_pause_schedules(self) -> None:
-        """Switch all active slots off, remembering them by content (not by index)."""
-        if not self.write_enabled:
-            raise HomeAssistantError("Zeitplan-Schreiben ist gesperrt (Schalter 'Zeitplan-Schreiben freigeben')")
+        """Switch all active slots off, remembering them by content (not by index); one session."""
+        self._gate()
         if self.paused is not None:
-            _LOGGER.debug("%s: already paused (%s)", self.address, self.paused)
-            return
-        await self.async_status_check(raise_err=True)  # indices/content as of now
-        act = [(n, s) for n in range(1, SLOTS + 1) if (s := self.slot_info(n)) and s["active"]]
-        self.paused = [content_key(s) for _, s in act]
-        await self._store.async_save(self._data())  # remember first, then switch off
-        for n, _ in act:
-            await self.async_write_slot(n, active=False)
+            # already paused: only act if cached slots of the remembered contents are active again
+            left = list(self.paused)
+            todo = [n for n in range(1, SLOTS + 1) if (s := self.slot_info(n)) and s["active"]
+                    and content_key(s) in left and not left.remove(content_key(s))]
+            if not todo:
+                return
+
+        def plan(d: "AirversaDiffuser") -> dict:
+            act = [(n, s) for n in range(1, SLOTS + 1) if (s := d.slot_info(n)) and s["active"]]
+            if d.paused is None:
+                d.paused = [content_key(s) for _, s in act]
+            else:  # retry after a failed run: only slots that belong to the remembered pause
+                left = list(d.paused)
+                act = [(n, s) for n, s in act if content_key(s) in left and not left.remove(content_key(s))]
+            return {n: {"active": False} for n, _ in act}
+
+        await self.async_write_slots(plan, action="Zeitpläne pausieren")
 
     async def async_resume_schedules(self) -> None:
         """Switch the remembered slots on again, matched by content; index shifts do not matter."""
-        if not self.write_enabled:
-            raise HomeAssistantError("Zeitplan-Schreiben ist gesperrt (Schalter 'Zeitplan-Schreiben freigeben')")
+        self._gate()
         if self.paused is None:
             return
-        await self.async_status_check(raise_err=True)
-        todo, used = list(self.paused), set()
-        for key in list(todo):
-            hit = next((n for n in range(1, SLOTS + 1) if n not in used
-                        and (s := self.slot_info(n)) and content_key(s) == key), None)
-            if hit is None:
-                _LOGGER.warning("%s: schedule %r no longer exists, not restored", self.address, key)
-            else:
+
+        def plan(d: "AirversaDiffuser") -> dict:
+            out, used = {}, set()
+            for key in d.paused:
+                hit = next((n for n in range(1, SLOTS + 1) if n not in used
+                            and (s := d.slot_info(n)) and content_key(s) == key), None)
+                if hit is None:
+                    _LOGGER.warning("%s: schedule %r no longer exists, not restored", d.address, key)
+                    continue
                 used.add(hit)
-                if not self.slot_info(hit)["active"]:
-                    await self.async_write_slot(hit, active=True)
-            todo.remove(key)
-            self.paused = todo  # a failure above keeps the rest for the next resume
-            await self._store.async_save(self._data())
+                if not d.slot_info(hit)["active"]:
+                    out[hit] = {"active": True}
+            return out
+
+        await self.async_write_slots(plan, action="Zeitpläne fortsetzen")
+        # only a fully confirmed run forgets the merker; on failure the next resume repeats it (idempotent)
         self.paused = None
         await self._store.async_save(self._data())
         self._notify_listeners()
@@ -574,9 +696,21 @@ class AirversaDiffuser:
             if running != self._is_on:
                 self._is_on = running
             self._notify_listeners()
+        elif head == 0x42 and len(payload) > 4:
+            self._set_name(payload)
+            self._fresh.add(0x42)
+            self._touch()
+            self._notify_listeners()
+        elif head == 0x48 and len(payload) > OIL_OFFSET:
+            self._set_oil(payload)
+            self._fresh.add(0x48)
+            self._touch()
+            self._notify_listeners()
+        elif head in (0x43, 0x4B):
+            _LOGGER.info("%s: push 0x%02X len=%d (fill level / battery, not evaluated)", self.address, head, len(payload))
         elif head == 0x4A and len(payload) >= 14 and 1 <= payload[5] <= SLOTS:
             self.slots[payload[5]] = payload
-            self._fresh_slots.add(payload[5])
+            self._fresh.add(payload[5])
             if (s := parse_slot(payload)) and not is_allday(s):
                 self.last_range[payload[5]] = (s["start"], s["end"])
             if payload[5] == 1:

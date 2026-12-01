@@ -49,4 +49,5 @@ class AirversaSlotEntity(AirversaEntity):
 
     @property
     def available(self) -> bool:
-        return self._d.fresh and self.info is not None
+        i = self.info
+        return self._d.fresh and i is not None and i["occupied"]  # free slots: unavailable
