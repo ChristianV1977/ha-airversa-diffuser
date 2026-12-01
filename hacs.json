@@ -1,5 +1,5 @@
 {
-  "name": "Airversa Scenta Diffuser",
+  "name": "Airversa Scenta Diffuser (VCR-Fork)",
   "content_in_root": false,
   "render_readme": true,
   "homeassistant": "2024.11.0"
